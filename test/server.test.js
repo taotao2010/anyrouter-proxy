@@ -94,51 +94,62 @@ test('preserves raw POST bytes, path, query, business headers and response bytes
   assert.deepEqual(result.body, responseBody);
 });
 
-test('retries 429 and replays the identical body, then returns the successful response', { timeout: 5000 }, async (t) => {
-  const bodies = [];
-  const body = Buffer.from('{  "messages" : [] }\n');
-  const { port } = await fixture(t, async (request, response) => {
-    bodies.push(await collect(request));
-    if (bodies.length < 3) {
-      response.writeHead(429, { 'retry-after': '0', 'x-intermediate': 'hidden' });
-      response.end('rate limited');
-    } else {
-      response.writeHead(200, { 'x-final': 'yes' });
-      response.end('success');
-    }
+for (const status of [429, 503]) {
+  test(`retries ${status} and replays the identical body, then returns the successful response`, { timeout: 5000 }, async (t) => {
+    const bodies = [];
+    const paths = [];
+    const warnings = [];
+    const body = Buffer.from('{  "model" : "gpt-6.1-sol", "input" : "你好" }\n');
+    const unavailable = '没有符合亲和容量或等级门槛的可用渠道（模型 gpt-6.1-sol，Azure TPM 5000000，OpenAI TPM 0，Anthropic ITPM 0，AI Studio T2，拦截未知等级 false）';
+    const { port } = await fixture(t, async (request, response) => {
+      paths.push(request.url);
+      bodies.push(await collect(request));
+      if (bodies.length < 3) {
+        response.writeHead(status, { 'retry-after': '0', 'x-intermediate': 'hidden' });
+        response.end(status === 503 ? JSON.stringify({ error: { message: unavailable } }) : 'rate limited');
+      } else {
+        response.writeHead(200, { 'x-final': 'yes' });
+        response.end('success');
+      }
+    }, { logger: { warn(message) { warnings.push(message); }, error() {} } });
+    const result = await post(port, body, { path: '/v1/responses' });
+    assert.equal(bodies.length, 3);
+    for (const received of bodies) assert.deepEqual(received, body);
+    assert.deepEqual(paths, ['/v1/responses', '/v1/responses', '/v1/responses']);
+    assert.equal(result.status, 200);
+    assert.equal(result.body.toString(), 'success');
+    assert.equal(result.headers['retry-after'], undefined);
+    assert.equal(result.headers['x-intermediate'], undefined);
+    assert.equal(result.headers['x-final'], 'yes');
+    assert.deepEqual(warnings, [`[${status}] Retrying immediately`, `[${status}] Retrying immediately`]);
   });
-  const result = await post(port, body);
-  assert.equal(bodies.length, 3);
-  for (const received of bodies) assert.deepEqual(received, body);
-  assert.equal(result.status, 200);
-  assert.equal(result.body.toString(), 'success');
-  assert.equal(result.headers['x-intermediate'], undefined);
-  assert.equal(result.headers['x-final'], 'yes');
-});
+}
 
-test('immediately retries repeated 429 responses without a limit, ignoring Retry-After', { timeout: 5000 }, async (t) => {
-  let attempts = 0;
-  const { port } = await fixture(t, (request, response) => {
-    attempts += 1;
-    request.resume();
-    if (attempts <= 25) {
-      const headers = attempts % 3 === 0 ? {} : {
-        'retry-after': attempts % 2 === 0 ? '3600' : 'Thu, 01 Jan 2099 00:00:00 GMT',
-      };
-      response.writeHead(429, headers);
-      response.end('limited');
-    } else {
-      response.writeHead(200, { 'x-attempt': String(attempts) });
-      response.end('success');
-    }
+for (const statuses of [[429], [503], [429, 503]]) {
+  test(`immediately retries repeated ${statuses.join('/')} responses without a limit, ignoring Retry-After`, { timeout: 5000 }, async (t) => {
+    let attempts = 0;
+    const { port } = await fixture(t, (request, response) => {
+      attempts += 1;
+      request.resume();
+      if (attempts <= 25) {
+        const headers = attempts % 3 === 0 ? {} : {
+          'retry-after': attempts % 2 === 0 ? '3600' : 'Thu, 01 Jan 2099 00:00:00 GMT',
+        };
+        response.writeHead(statuses[(attempts - 1) % statuses.length], headers);
+        response.end('temporarily unavailable');
+      } else {
+        response.writeHead(200, { 'x-attempt': String(attempts) });
+        response.end('success');
+      }
+    });
+    const result = await post(port);
+    assert.equal(attempts, 26);
+    assert.equal(result.status, 200);
+    assert.equal(result.headers['retry-after'], undefined);
+    assert.equal(result.headers['x-attempt'], '26');
+    assert.equal(result.body.toString(), 'success');
   });
-  const result = await post(port);
-  assert.equal(attempts, 26);
-  assert.equal(result.status, 200);
-  assert.equal(result.headers['retry-after'], undefined);
-  assert.equal(result.headers['x-attempt'], '26');
-  assert.equal(result.body.toString(), 'success');
-});
+}
 
 test('does not retry other upstream statuses', { timeout: 5000 }, async (t) => {
   for (const status of [400, 500]) {
@@ -208,28 +219,30 @@ test('returns 502 for an upstream connection failure', { timeout: 5000 }, async 
   assert.equal(result.status, 502);
 });
 
-test('cancels an ongoing unlimited retry when the client disconnects', { timeout: 5000 }, async (t) => {
-  let attempts = 0;
-  let onRetryStarted;
-  let onUpstreamClosed;
-  const retryStarted = new Promise((resolve) => { onRetryStarted = resolve; });
-  const upstreamClosed = new Promise((resolve) => { onUpstreamClosed = resolve; });
-  const { port } = await fixture(t, (request, response) => {
-    attempts += 1;
-    request.resume();
-    if (attempts === 1) {
-      response.writeHead(429);
-      response.end('limited');
-    } else {
-      request.socket.once('close', onUpstreamClosed);
-      onRetryStarted();
-    }
+for (const status of [429, 503]) {
+  test(`cancels an ongoing unlimited ${status} retry when the client disconnects`, { timeout: 5000 }, async (t) => {
+    let attempts = 0;
+    let onRetryStarted;
+    let onUpstreamClosed;
+    const retryStarted = new Promise((resolve) => { onRetryStarted = resolve; });
+    const upstreamClosed = new Promise((resolve) => { onUpstreamClosed = resolve; });
+    const { port } = await fixture(t, (request, response) => {
+      attempts += 1;
+      request.resume();
+      if (attempts === 1) {
+        response.writeHead(status);
+        response.end('temporarily unavailable');
+      } else {
+        request.socket.once('close', onUpstreamClosed);
+        onRetryStarted();
+      }
+    });
+    const request = http.request({ hostname: '127.0.0.1', port, method: 'POST', agent: false });
+    request.on('error', () => {});
+    request.end('{}');
+    await retryStarted;
+    request.destroy();
+    await upstreamClosed;
+    assert.equal(attempts, 2);
   });
-  const request = http.request({ hostname: '127.0.0.1', port, method: 'POST', agent: false });
-  request.on('error', () => {});
-  request.end('{}');
-  await retryStarted;
-  request.destroy();
-  await upstreamClosed;
-  assert.equal(attempts, 2);
-});
+}

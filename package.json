@@ -2,7 +2,7 @@
   "name": "anyrouter-proxy",
   "version": "1.0.0",
   "private": true,
-  "description": "Forward raw POST requests to AnyRouter with automatic 429 retries",
+  "description": "Forward raw POST requests to AnyRouter with automatic 429 and 503 retries",
   "engines": {
     "node": ">=18"
   },

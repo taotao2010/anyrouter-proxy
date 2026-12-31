@@ -72,9 +72,9 @@ function forward(request, response, body, options, signal) {
       headers,
       signal,
     }, (upstreamResponse) => {
-      if (upstreamResponse.statusCode === 429) {
+      if (upstreamResponse.statusCode === 429 || upstreamResponse.statusCode === 503) {
         upstreamResponse.on('error', reject);
-        upstreamResponse.on('end', () => resolve(true));
+        upstreamResponse.on('end', () => resolve(upstreamResponse.statusCode));
         upstreamResponse.resume();
         return;
       }
@@ -133,9 +133,9 @@ function createProxyServer(config = {}) {
     try {
       const body = await readBody(request, options.maxBodyBytes);
       while (!controller.signal.aborted) {
-        const shouldRetry = await forward(request, response, body, options, controller.signal);
-        if (!shouldRetry) return;
-        options.logger.warn('[429] Retrying immediately');
+        const retryStatus = await forward(request, response, body, options, controller.signal);
+        if (!retryStatus) return;
+        options.logger.warn(`[${retryStatus}] Retrying immediately`);
       }
     } catch (error) {
       if (controller.signal.aborted) return;
