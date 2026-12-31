@@ -1,0 +1,14 @@
+{
+  "name": "anyrouter-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Forward raw POST requests to AnyRouter with automatic 429 retries",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "start:pm2": "pm2 start ecosystem.config.cjs",
+    "test": "node --test"
+  }
+}
